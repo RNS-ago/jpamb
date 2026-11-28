@@ -485,9 +485,8 @@ def partitions(selected):
     return [part for part in parts if not any(r.empty for r in part.values())]
 
 
-def run_partitions(bc, methodid, domain, stubs, parts, steps=1000):
-    """Run once per input partition and union the results; incomplete if any run is."""
-    final, findings = set(), set()
+def partition_results(bc, methodid, domain, stubs, parts, steps=1000):
+    """Keep findings associated with the input region that produced them."""
     for part in parts:
         ai = AbstractInterpreter.initial(bc, methodid, None, domain=domain, stubs=stubs)
         start = next(iter(ai.states))
@@ -497,13 +496,21 @@ def run_partitions(bc, methodid, domain, stubs, parts, steps=1000):
         if any(state.locals[p].empty for p in part):
             continue  # the region lies outside the parameter's type, e.g. 2 for a boolean
         ai.states[start] = state
+        final = set()
         budget = steps
         while budget > 0 and ai.worklist:
             final.update(ai.step()[1])
             budget -= 1
-        if ai.worklist:
+        yield part, final, ai.findings, bool(ai.worklist)
+
+
+def run_partitions(bc, methodid, domain, stubs, parts, steps=1000):
+    final, findings = set(), set()
+    for _, outcomes, warnings, incomplete in partition_results(bc, methodid, domain, stubs, parts, steps):
+        final.update(outcomes)
+        if incomplete:
             return final, findings, True
-        findings |= ai.findings
+        findings.update(warnings)
     return final, findings, False
 
 

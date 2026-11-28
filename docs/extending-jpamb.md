@@ -75,3 +75,27 @@ $ uv run jpamb build --benchmark <your_interpreter>
 
 Please inspect the `target/stats/benchmark.sexp` file and ensure that only the
 newly added cases has changed.
+
+## Generating JDBC witness tests
+
+From the repository root, with the benchmark built, a JDK on PATH and the
+JUnit Platform Console standalone jar (tested with 1.11.4), run:
+
+```sh
+uv run --project solutions/static jdbc-witness --junit /path/to/junit-platform-console-standalone.jar \
+  'jpamb.cases.Jdbc.queryAlternativesMismatch:(Z)V' \
+  'jpamb.cases.Jdbc.insertOrders:([I)V' > JdbcWitnessTest.java
+```
+
+The command analyses each method, tries up to 32 input tuples per finding
+per partition, and runs the candidates with assertions enabled against H2.
+Standard output contains one passing JUnit test per reproduced finding.
+Standard error lists confirmed findings, unsuccessful searches and unsupported
+cases. An unsuccessful search is inconclusive. The search reads no benchmark
+input annotations. SQL errors are checked by H2 code and benchmark source
+line. Retained coupons use the existing database postconditions in
+`insertOrders` and `reuseAfterBatch`. Injection warnings have no replay oracle.
+
+Compile the emitted file against JUnit and `target/classes`. To rerun it,
+enable Java assertions (`-ea`) and include its class directory,
+`target/classes`, and `lib/h2-2.5.252.jar` on the JUnit console class path.
