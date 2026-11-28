@@ -1,4 +1,4 @@
-"""Abstract strings: a set of at most K templates, or top (any string).
+"""Abstract strings: at most K templates, or unknown text with a taint flag.
 
 A template is a sequence of known text and holes. A hole stands for any
 string, and is tainted if user input may flow into it.
@@ -47,15 +47,23 @@ def _pattern(template: Template) -> re.Pattern:
 
 @dataclass(frozen=True)
 class Str(Abstraction, Lattice):
-    # None is top. Top may contain user input.
+    # None means unknown text. Top additionally permits user input.
     templates: frozenset[Template] | None
 
+    # Only used when the text is unknown but its provenance is still known.
+    clean_summary: bool = False
+
     K: ClassVar[int] = 8
+
+    def __post_init__(self):
+        if self.clean_summary and self.templates is not None:
+            raise ValueError("A clean summary requires unknown text")
 
     @classmethod
     def _of(cls, templates: Iterable[Template]) -> Self:
         ts = frozenset(templates)
-        return cls(None) if len(ts) > cls.K else cls(ts)
+        value = cls(ts)
+        return cls(None, clean_summary=not value.tainted()) if len(ts) > cls.K else value
 
     @classmethod
     def const(cls, s: str) -> Self:
@@ -81,7 +89,7 @@ class Str(Abstraction, Lattice):
 
     def __le__(self, other: Self) -> bool:
         if other.templates is None:
-            return True
+            return not other.clean_summary or not self.tainted()
         return self.templates is not None and self.templates <= other.templates
 
     def __lt__(self, other: Self) -> bool:
@@ -97,7 +105,7 @@ class Str(Abstraction, Lattice):
         if not isinstance(other, Str):
             return NotImplemented
         if self.templates is None or other.templates is None:
-            return Str.top()
+            return Str(None, clean_summary=not (self.tainted() or other.tainted()))
         return Str._of(self.templates | other.templates)
 
     def __and__(self, other: Self) -> Self:
@@ -106,16 +114,21 @@ class Str(Abstraction, Lattice):
         if not isinstance(other, Str):
             return NotImplemented
         if self.templates is None:
-            return other
+            if not self.clean_summary or not other.tainted():
+                return other
+            if other.templates is None:
+                return self
+            return Str._of(t for t in other.templates
+                           if not any(isinstance(c, Hole) and c.tainted for c in t))
         if other.templates is None:
-            return self
+            return other & self
         return Str(self.templates & other.templates)
 
     def concat(self, other: Self) -> Self:
         if self == Str.bot() or other == Str.bot():
             return Str.bot()
         if self.templates is None or other.templates is None:
-            return Str.top()
+            return Str(None, clean_summary=not (self.tainted() or other.tainted()))
         return Str._of(
             normalize(a + b) for a in self.templates for b in other.templates
         )
@@ -138,12 +151,12 @@ class Str(Abstraction, Lattice):
 
     def tainted(self) -> bool:
         if self.templates is None:
-            return True
+            return not self.clean_summary
         return any(isinstance(c, Hole) and c.tainted for t in self.templates for c in t)
 
     def __str__(self):
         if self.templates is None:
-            return "T"
+            return "T(clean)" if self.clean_summary else "T"
         shown = (
             "·".join(f'"{c}"' if isinstance(c, str) else str(c) for c in t) or '""'
             for t in self.templates

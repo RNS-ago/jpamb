@@ -230,18 +230,54 @@ type StubKey = tuple[str, str, str]
 type Stub = Callable[[PC, State, Lattice | None, tuple[Lattice, ...]], Iterable[CallResult | Finding | str]]
 
 
-def dispatch_call(pc, op, state, stubs: Mapping[StubKey, Stub]):
+def run_leaf_helper(bc, method, caller, args, domain, stubs):
+    """Evaluate an acyclic same-class static helper in bytecode order."""
+    try:
+        raw = bc.suite.findmethod(method, eff=bc.eff)
+    except (IndexError, AssertionError) as error:
+        raise NotImplementedError(f"Cannot resolve helper {method}") from error
+    if ("static" not in raw["access"] or not raw.get("code") or raw["code"]["exceptions"]
+            or any(isinstance(t, (jvm.Long, jvm.Double)) for t in method.extension.params)):
+        raise NotImplementedError(f"Unsupported helper signature or exception handling: {method}")
+    body = bc.getmethod(method)
+    if any(getattr(op, "target", i + 1) <= i for i, op in enumerate(body.opcodes)):
+        raise NotImplementedError(f"Unsupported helper control flow or signature: {method}")
+    locals_ = tuple(args) + (domain.bottom(),) * (body.max_locals - len(args))
+    states = {0: State(locals_, (), caller.memory, arrays=caller.arrays)}
+    join = getattr(domain, "join", or_)
+    for i, op in enumerate(body.opcodes):
+        if i not in states:
+            continue
+        state = states.pop(i)
+        if isinstance(op, jvm.Return):
+            value = None if method.extension.return_type is None else state.stack[-1]
+            yield CallResult(replace(caller, memory=state.memory, arrays=state.arrays), value)
+            continue
+        for result in successors(bc, PC(method, i), state, domain, stubs, allow_helpers=False):
+            if isinstance(result, (Finding, str)):
+                yield result
+            else:
+                target, after = result
+                prior = states.get(target.offset)
+                states[target.offset] = after if prior is None else prior.merge(after, join)
+
+
+def dispatch_call(pc, op, state, stubs: Mapping[StubKey, Stub], bc=None, domain=SignDomain):
     """Pass the residual state, receiver (None for static), and arguments in Java order."""
     method = op.method.extension
     descriptor = method.encode().split(":", 1)[1]
     key = (op.method.classname.slashed(), method.name, descriptor)
-    if key not in stubs:
-        raise NotImplementedError(f"No stub registered for {key}")
     args, after = state.pop(len(method.params))
     receiver = None
     if not isinstance(op, jvm.InvokeStatic):
         (receiver,), after = after.pop()
-    for result in stubs[key](pc, after, receiver, args):
+    if key in stubs:
+        results = stubs[key](pc, after, receiver, args)
+    elif bc is not None and isinstance(op, jvm.InvokeStatic) and op.method.classname == pc.method.classname:
+        results = run_leaf_helper(bc, op.method, after, args, domain, stubs)
+    else:
+        raise NotImplementedError(f"No stub registered for {key}")
+    for result in results:
         if isinstance(result, (Finding, str)):
             yield result
             continue
@@ -273,11 +309,12 @@ def successors(
     state: State,
     domain: DomainAdapter = SignDomain,
     stubs=None,
+    *, allow_helpers=True,
 ) -> Iterable[tuple[PC, State] | Finding | str]:
     opr = bc[pc]
     match opr:
         case jvm.InvokeStatic() | jvm.InvokeVirtual() | jvm.InvokeInterface() | jvm.InvokeSpecial():
-            yield from dispatch_call(pc, opr, state, stubs or {})
+            yield from dispatch_call(pc, opr, state, stubs or {}, bc if allow_helpers else None, domain)
         case jvm.Push(type=typ, value=value):
             yield pc + 1, state.push(domain.literal(typ, value))
         case jvm.ArrayLength() | jvm.ArrayLoad(type=jvm.Int()) | jvm.ArrayStore(type=jvm.Int()):
@@ -541,7 +578,7 @@ def _analyse(use_intervals, budget=PARTITION_BUDGET):
         # Unsupported instruction or call: give up soundly.
         final, incomplete = set(), True
 
-    # Only a loop can run forever; the interpreter does not follow calls.
+    # Inlined helpers are acyclic; unsupported callees make the run incomplete.
     code = bc.getmethod(methodid).opcodes
     has_loop = any(getattr(op, "target", pc + 1) <= pc for pc, op in enumerate(code))
 

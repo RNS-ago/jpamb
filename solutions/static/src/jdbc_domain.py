@@ -69,21 +69,35 @@ def _initial_bindings(arity: int | None) -> Bindings | None:
 
 @dataclass(frozen=True)
 class JDBCState(Lattice):
-    """Bounded powerset of summary records; None is top, empty is bottom.
+    """Bounded sets of records, with lifecycle summaries after overflow.
 
     Ordering is set inclusion on records, not inclusion of their concrete
     meanings. Unknown fields are opaque summary tokens. In particular, meet
     is structural intersection; do not use it as a concrete branch-refinement
     operator. Forward transfer and join are the intended analysis operations.
-    The ascending chain height is at most MAX_ALTERNATIVES + 2 elements.
+    Overflow keeps the possible open/closed flags. Both flags with no
+    records is top. The empty record set is bottom.
     """
     alternatives: frozenset[Statement] | None
+
+    # For summaries only: True = open, False = closed, None = either.
+    summary_open: bool | None = None
 
     def __post_init__(self):
         if self.alternatives is not None:
             alternatives = frozenset(self.alternatives)
-            object.__setattr__(self, "alternatives",
-                               None if len(alternatives) > MAX_ALTERNATIVES else alternatives)
+            if self.summary_open is not None:
+                raise ValueError("Lifecycle summaries require unknown records")
+            if len(alternatives) > MAX_ALTERNATIVES:
+                flags = {s.opened for s in alternatives}
+                object.__setattr__(self, "summary_open", flags.pop() if len(flags) == 1 else None)
+                alternatives = None
+            object.__setattr__(self, "alternatives", alternatives)
+
+    def _open_flags(self):
+        if self.alternatives is not None:
+            return {s.opened for s in self.alternatives}
+        return {True, False} if self.summary_open is None else {self.summary_open}
 
     @classmethod
     def top(cls):
@@ -115,7 +129,8 @@ class JDBCState(Lattice):
         if not isinstance(other, JDBCState):
             return NotImplemented
         if self.alternatives is None or other.alternatives is None:
-            return self.top()
+            flags = self._open_flags() | other._open_flags()
+            return JDBCState(None, flags.pop() if len(flags) == 1 else None)
         return JDBCState(self.alternatives | other.alternatives)
 
     def __and__(self, other):
@@ -123,17 +138,19 @@ class JDBCState(Lattice):
         if not isinstance(other, JDBCState):
             return NotImplemented
         if self.alternatives is None:
-            return other
+            if self.summary_open is None:
+                return other
+            if other.alternatives is None:
+                return self if self.summary_open in other._open_flags() else self.bot()
+            return JDBCState(frozenset(s for s in other.alternatives if s.opened == self.summary_open))
         if other.alternatives is None:
-            return self
+            return other & self
         return JDBCState(self.alternatives & other.alternatives)
 
     def __lt__(self, other):
         if not isinstance(other, JDBCState):
             return NotImplemented
-        if other.alternatives is None:
-            return self.alternatives is not None
-        return self.alternatives is not None and self.alternatives < other.alternatives
+        return self != other and (self | other) == other
 
     def __gt__(self, other):
         if not isinstance(other, JDBCState):
@@ -145,7 +162,7 @@ class JDBCState(Lattice):
 
     def __str__(self):
         if self.alternatives is None:
-            return "JDBC_TOP"
+            return "JDBC_TOP" if self.summary_open is None else f"JDBC_SUMMARY(open={self.summary_open})"
         if not self.alternatives:
             return "JDBC_BOTTOM"
         return "JDBC{" + ", ".join(sorted(map(repr, self.alternatives))) + "}"
@@ -193,8 +210,11 @@ class JDBCState(Lattice):
         if self.alternatives is None:
             # Overflow loses object details. Keep both success and error possible.
             if operation == "close":
-                return Transition(self.top())
-            errors.add("closed-statement")
+                return Transition(JDBCState(None, False))
+            if self.summary_open is not True:
+                errors.add("closed-statement")
+            if self.summary_open is False:
+                return Transition(self.bot(), frozenset(errors))
             if operation == "bind":
                 errors.add("invalid-parameter-index")
                 if index is not None and index <= 0:
@@ -202,7 +222,7 @@ class JDBCState(Lattice):
             if operation in ("execute", "add_batch", "execute_batch"):
                 errors.add("missing-parameter-binding")
                 warnings.add("retained-parameter")
-            return Transition(self.top(), frozenset(errors), frozenset(warnings))
+            return Transition(JDBCState(None, True), frozenset(errors), frozenset(warnings))
 
         for s in self.alternatives:
             if operation == "close":

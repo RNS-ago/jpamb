@@ -58,8 +58,8 @@ def literal(typ, value):
     raise ValueError(f"Invalid replay input {value!r} for {typ}")
 
 
-def test_body(finding, inputs, lines=()):
-    method = finding.pc.method
+def test_body(finding, inputs, lines=(), entry=None):
+    method = entry or finding.pc.method
     if len(inputs) != len(method.extension.params):
         raise ValueError("Replay requires a concrete witness input for each parameter")
     args = ", ".join(literal(t, v) for t, v in zip(method.extension.params, inputs))
@@ -79,6 +79,8 @@ def test_body(finding, inputs, lines=()):
     else:
         raise ValueError(f"Unsupported replay oracle: {finding.kind}")
     if lines:
+        site = finding.pc.method
+        owner, name = site.classname.dotted(), site.extension.name
         match = " || ".join(f"f.getLineNumber() == {n}" for n in sorted(set(lines)))
         body += ["assertTrue(java.util.Arrays.stream(error.getStackTrace()).anyMatch(f ->",
                  f'    f.getClassName().equals("{owner}") && f.getMethodName().equals("{name}")',
@@ -141,12 +143,13 @@ def collect(bc, method):
             print(f"{method}: analysis step limit", file=sys.stderr)
         for finding in sorted(findings, key=lambda f: (f.pc.offset, f.kind)):
             trials = candidates[finding]
-            lines = oracle_lines(finding, raw)
+            source = raw if finding.pc.method == method else bc.suite.findmethod(finding.pc.method, eff=bc.eff)["code"]
+            lines = oracle_lines(finding, source)
             if lines:
                 choices = [values(t, part.get(i, Interval.top()), hints.constants)
                            for i, t in enumerate(method.extension.params)]
                 for args in islice(product(*choices), 32):
-                    trials[args] = test_body(finding, args, lines)
+                    trials[args] = test_body(finding, args, lines, method)
     return candidates
 
 
@@ -201,14 +204,15 @@ def main():
                 name = f"{method.extension.name}_{finding.kind.replace('-', '_')}_{finding.pc.offset}_{len(tests)}"
                 tests.append((name, body))
                 names.append(name)
-            groups[finding] = names
+            groups[method, finding] = names
     passed = replay(tests, bc.suite.classfiles_folder, args.h2, args.junit) if tests else set()
     bodies = dict(tests)
     witnesses = []
-    for finding, names in groups.items():
+    for (method, finding), names in groups.items():
         first = next((name for name in names if name in passed), None)
         status = "confirmed" if first else ("unconfirmed" if names else "no replay oracle or inputs")
-        print(f"{finding.pc} {finding.kind}: {status}", file=sys.stderr)
+        location = str(finding.pc) if finding.pc.method == method else f"{method} via {finding.pc}"
+        print(f"{location} {finding.kind}: {status}", file=sys.stderr)
         if first:
             witnesses.append((first, bodies[first]))
     print(suite_source(witnesses), end="")

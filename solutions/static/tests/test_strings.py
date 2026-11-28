@@ -13,7 +13,7 @@ def st_template():
 
 def st_str():
     return st.one_of(
-        st.just(Str.top()),
+        st.sampled_from([Str.top(), Str(None, clean_summary=True)]),
         st.frozensets(st_template(), max_size=Str.K).map(Str),
     )
 
@@ -105,7 +105,9 @@ def test_or_query_loop_reaches_top_after_k():
         sb = sb | sb.concat(Str.const(" OR id = ?"))
     assert len(sb.templates) == Str.K
     sb = sb | sb.concat(Str.const(" OR id = ?"))
-    assert sb == Str.top()
+    assert sb.possible_strings() is None and not sb.tainted()
+    assert sb.concat(Str.input()).tainted()
+    assert (sb | Str.input()).tainted()
 
 
 def test_say_hello_equals():

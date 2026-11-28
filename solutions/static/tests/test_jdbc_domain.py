@@ -102,8 +102,12 @@ def test_bounded_join():
     s = JDBCState.bot()
     for n in range(MAX_ALTERNATIVES + 1):
         s = s | JDBCState.prepare([QueryShape(str(n), 1)])
-    assert s == JDBCState.top()
-    assert s.bind(1).state == JDBCState.top()
+    assert s == JDBCState(None, True)
+    assert "closed-statement" not in s.bind(1).errors
+    closed = s.close().state
+    assert closed.execute().errors == {"closed-statement"}
+    assert closed.execute().state == JDBCState.bot()
+    assert (s | closed) == JDBCState.top()
 
 
 def test_bottom_has_no_successor_or_error():
@@ -219,7 +223,7 @@ def test_structural_meet_is_not_concrete_refinement():
 
 def test_lattice_and_transfer_monotonicity_sample():
     from itertools import product
-    states = [JDBCState.bot(), JDBCState.top(), prepared(0), prepared(1),
+    states = [JDBCState.bot(), JDBCState.top(), JDBCState(None, True), JDBCState(None, False), prepared(0), prepared(1),
               prepared(1).bind(1).state, prepared(1).close().state,
               prepared(1).bind(1).state.add_batch().state, JDBCState.prepare(None)]
     states += [a | b for a, b in product(states, repeat=2)]
